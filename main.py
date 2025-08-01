@@ -324,7 +324,7 @@ def test_on_the_fly(model, projection_head, test_loader, threshold_, val_feats, 
     np.random.seed(0)
     torch.manual_seed(0)
 
-    AGE_est = AGE(all_feats, class_feats, val_feats, val_targets, args)
+    AGE_est = AGE(class_feats, val_feats, val_targets, args)
 
     AGE_pred = []
     for i, item in tqdm(enumerate(all_feats)):
