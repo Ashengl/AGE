@@ -19,7 +19,7 @@ from sklearn.covariance import LedoitWolf
 
 class AGE:
 
-    def __init__(self, all_feats, class_feats_, val_feats, val_targets, args):
+    def __init__(self, class_feats_, val_feats, val_targets, args):
         method = {
             "PCA": lambda: PCA(n_components=42),
             "LDA": lambda: LinearDiscriminantAnalysis(n_components=32),
@@ -31,7 +31,6 @@ class AGE:
         supervised = {"LDA", "PLS", "NCA"}
 
         self.known_class = args.num_labeled_classes
-        self.all_feats = all_feats
         self.class_feats_ = class_feats_
         constructor = method[args.method]
         self.model = constructor()
@@ -56,7 +55,7 @@ class AGE:
         sign, logdet = np.linalg.slogdet(cov)
 
         log_pdf = -0.5 * (d * np.log(2 * np.pi) + logdet + mahal)
-        pdf_val = np.exp(log_pdf)  # 最后一步再exp
+        pdf_val = np.exp(log_pdf)
 
         return pdf_val
 
@@ -70,15 +69,13 @@ class AGE:
             if cnt <= 1:
                 self.cov_known.append(self.cov_matrix + np.eye(self.val_feats.shape[1]) * self.epsilon)
             else:
-                lw = LedoitWolf().fit(self.val_feats[self.val_targets == i])  # X 是 (n_samples, n_features) 的数组
-                cov = lw.covariance_  # 稳定的协方差矩阵估计
+                lw = LedoitWolf().fit(self.val_feats[self.val_targets == i]) 
+                cov = lw.covariance_ 
                 self.cov_known.append(cnt / (cnt + self.soft) * cov + self.soft / (cnt + self.soft) * self.cov_matrix + np.eye(
                     self.val_feats.shape[1]) * self.epsilon)
 
         for i in range(self.known_class):
             self.inv_cov_list.append(np.linalg.inv(self.cov_known[i]))
-
-        self.all_feats = self.model.transform(self.all_feats)
         self.class_feats_ = self.model.transform(self.class_feats_)
 
     def add_old_points(self, i, item):
@@ -115,8 +112,8 @@ class AGE:
             self.class_feats_[pred_all] = ((self.count[pred_new] - 1) * self.class_feats_[pred_all] + item) / \
                                           self.count[pred_new]
             cnt = self.count[pred_new]
-            lw = LedoitWolf().fit(self.new_feats[pred_new])  # X 是 (n_samples, n_features) 的数组
-            cov = lw.covariance_  # 稳定的协方差矩阵估计
+            lw = LedoitWolf().fit(self.new_feats[pred_new])
+            cov = lw.covariance_
             self.cov_known[pred_all] = cnt / (cnt + self.soft) * cov + self.soft / (
                         cnt + self.soft) * self.cov_matrix + np.eye(
                 self.val_feats.shape[1]) * self.epsilon
