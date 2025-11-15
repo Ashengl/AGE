@@ -73,14 +73,12 @@ You may customize the training by modifying the `args` inside `main.py`
 
 Below are the t-SNE visualizations of our features:
 
-<p float="left">
-  <img src="assets/tsne_ground_truth.gif" width="45%" alt="Ground Truth" />
-  <img src="assets/tsne_prediction.gif" width="45%" alt="AGE Predictions" />
-</p>
+<div align="center">
+  <img width="100%" alt="Ground Truth" src="assets/tsne_ground_truth.gif">
+</div>
 
 * **Left:** Ground truth labels.  
 * **Right:** Predictions by AGE (Adaptive Gaussian Expansion).  
-
 
 ## 🙏 Acknowledgements
 
