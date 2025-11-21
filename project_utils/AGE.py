@@ -1,25 +1,16 @@
-import argparse
-import os
-import random
-import time
-
-from torch.utils.data import DataLoader
-import numpy as np
-from sklearn.cluster import KMeans
 import torch
-
-from sklearn.decomposition import PCA
+import numpy as np
+from sklearn.decomposition import PCA, FastICA
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
-from sklearn.decomposition import FastICA
 from sklearn.cross_decomposition import PLSRegression
 from sklearn.random_projection import GaussianRandomProjection
 from sklearn.neighbors import NeighborhoodComponentsAnalysis
 from sklearn.covariance import LedoitWolf
 
-
 class AGE:
-
-    def __init__(self, class_feats_, val_feats, val_targets, args):
+    def __init__(self, class_feats_, val_feats, val_targets, args, lw_window=32):
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.lw_window = lw_window  
         method = {
             "PCA": lambda: PCA(n_components=42),
             "LDA": lambda: LinearDiscriminantAnalysis(n_components=32),
@@ -30,95 +21,115 @@ class AGE:
         }
         supervised = {"LDA", "PLS", "NCA"}
 
-        self.known_class = args.num_labeled_classes
-        self.class_feats_ = class_feats_
-        constructor = method[args.method]
-        self.model = constructor()
-        self.val_feats = val_feats
-        self.val_targets = val_targets
-        self.count = []
-        self.inv_cov_list = []
-        self.soft = args.soft
-        self.epsilon = args.epsilon
-        self.new_feats = []
+        self.known_class = int(args.num_labeled_classes)
+        self.soft = float(args.soft)
+        self.epsilon = float(args.epsilon)
+
+        self.model = method[args.method]()
         if args.method in supervised:
             self.model.fit(val_feats, val_targets)
-            self.val_feats = self.model.transform(val_feats)
+            val_feats_t = self.model.transform(val_feats)
+            class_feats_t = self.model.transform(class_feats_)
         else:
-            self.val_feats = self.model.fit_transform(val_feats)
-        self.init_cov()
+            val_feats_t = self.model.fit_transform(val_feats)
+            class_feats_t = self.model.transform(class_feats_)
 
-    def pdf(self, x, mu, inv_cov, cov):
-        d = x.shape[0]
-        delta = x - mu
-        mahal = delta @ inv_cov @ delta
-        sign, logdet = np.linalg.slogdet(cov)
+        self.val_feats = torch.tensor(val_feats_t, dtype=torch.float32, device=self.device)
+        self.val_targets = torch.tensor(val_targets, dtype=torch.long, device=self.device)
+        self.class_feats_ = torch.tensor(class_feats_t, dtype=torch.float32, device=self.device)
 
-        log_pdf = -0.5 * (d * np.log(2 * np.pi) + logdet + mahal)
-        pdf_val = np.exp(log_pdf)
+        self.count = []
+        self.est_cov_list = []
+        self.cov_known = []
+        self.L_list = []
+        self.new_recent_feats = []  
+        self.num_classes = self.class_feats_.shape[0]
 
-        return pdf_val
+        self._init_cov()
 
-    def init_cov(self):
+    def _cholesky_safe(self, cov):
+        cov = 0.5 * (cov + cov.T)
+        try:
+            return torch.linalg.cholesky(cov)
+        except RuntimeError:
+            return torch.linalg.cholesky(cov + torch.eye(cov.shape[0], device=cov.device) * max(self.epsilon,1e-6))
 
-        self.cov_matrix = np.cov(self.val_feats, rowvar=False) + np.eye(self.val_feats.shape[1]) * self.epsilon
-        self.cov_known, self.known_feat = [], []
+    def _init_cov(self):
+        D = self.val_feats.shape[1]
+        epsI = torch.eye(D, device=self.device) * self.epsilon
+        self.cov_matrix = torch.from_numpy(np.cov(self.val_feats.cpu().numpy(), rowvar=False)).to(self.device) + epsI
         for i in range(self.known_class):
-            cnt = sum(self.val_targets == i)
-            self.known_feat.append(self.val_feats[self.val_targets == i])
+            idx = (self.val_targets == i).cpu().numpy()
+            cnt = idx.sum()
             if cnt <= 1:
-                self.cov_known.append(self.cov_matrix + np.eye(self.val_feats.shape[1]) * self.epsilon)
+                cov_i = self.cov_matrix.clone()
             else:
-                lw = LedoitWolf().fit(self.val_feats[self.val_targets == i]) 
-                cov = lw.covariance_ 
-                self.cov_known.append(cnt / (cnt + self.soft) * cov + self.soft / (cnt + self.soft) * self.cov_matrix + np.eye(
-                    self.val_feats.shape[1]) * self.epsilon)
+                Xi = self.val_feats[idx].cpu().numpy()
+                lw = LedoitWolf().fit(Xi)
+                cov_i = torch.tensor(lw.covariance_, device=self.device, dtype=torch.float32)
+                cov_i = cnt/(cnt+self.soft)*cov_i + self.soft/(cnt+self.soft)*self.cov_matrix
+            cov_i += epsI
+            self.cov_known.append(cov_i)
+            self.L_list.append(self._cholesky_safe(cov_i))
 
-        for i in range(self.known_class):
-            self.inv_cov_list.append(np.linalg.inv(self.cov_known[i]))
-        self.class_feats_ = self.model.transform(self.class_feats_)
+    def _pdf_batch(self, x):
+        D = x.shape[0]
+        L_stack = torch.stack(self.L_list, dim=0)
+        delta = (x.unsqueeze(0) - self.class_feats_).unsqueeze(-1)
+        y = torch.linalg.solve_triangular(L_stack, delta, upper=False)
+        mahal = (y**2).sum(dim=(1,2))
+        diagL = torch.diagonal(L_stack, dim1=1, dim2=2)
+        logdet = 2.0 * diagL.log().sum(dim=1)
+        const = -0.5 * (D * torch.log(torch.tensor(2*np.pi, device=self.device)))
+        log_pdf = const - 0.5*(logdet + mahal)
+        return torch.exp(log_pdf)
 
-    def add_old_points(self, i, item):
-        item = self.model.transform(item.reshape(1, -1))[0]
-        cls = len(self.class_feats_)
-        prob = []
-        for j, inv_cov, mu, cov in zip(range(len(self.class_feats_)), self.inv_cov_list, self.class_feats_,
-                                       self.cov_known):
-            prob.append(self.pdf(item, mu=mu, inv_cov=inv_cov, cov=cov))
+    def add_old_points(self, i, item_np):
+        x = torch.tensor(self.model.transform(item_np.reshape(1,-1))[0], dtype=torch.float32, device=self.device)
+        probs = self._pdf_batch(x)
+        max_idx = int(torch.argmax(probs).item())
 
-        logit = np.linalg.norm(item - self.class_feats_, axis=1)
-        topk_indices = np.argsort(logit)[:]
-        # topk_indices = np.argsort(logit)[-3:]
-        mask_act = np.zeros_like(logit, dtype=bool)
-        mask_act[topk_indices] = True
-
-        prior = np.mean([c for msk, c in zip(mask_act, self.cov_known) if msk], axis=0)
-        prob = np.array(prob)
-        prob[:self.known_class] = prob[:self.known_class]
-        if prob.argmax() < self.known_class:
-
-            self.class_feats_ = np.vstack([self.class_feats_, item])
-            self.cov_known.append(prior)
+        if max_idx < self.known_class:
+            prior = torch.stack(self.cov_known).mean(dim=0)
+            self.class_feats_ = torch.vstack([self.class_feats_, x])
+            self.cov_known.append(prior.clone())
+            self.est_cov_list.append(prior.clone())
             self.count.append(1)
-            self.new_feats.append([item])
-            self.inv_cov_list.append(np.linalg.inv(prior))
-            return len(self.class_feats_) - 1
+            self.new_recent_feats.append([x])
+            self.L_list.append(self._cholesky_safe(prior))
+            self.num_classes += 1
+            return self.num_classes-1
         else:
-            pred_all = prob.argmax()
-            pred_new = int(pred_all - self.known_class)
+            pred_all = max_idx
+            pred_new = pred_all - self.known_class
+            if pred_new >= len(self.count):
+                self.count.extend([0]*(pred_new-len(self.count)+1))
+                self.est_cov_list.extend([self.cov_matrix.clone()]*(pred_new-len(self.est_cov_list)+1))
+                self.new_recent_feats.extend([[]]*(pred_new-len(self.new_recent_feats)+1))
+
             self.count[pred_new] += 1
-            self.new_feats[pred_new].append(item)
-            # target_feats = class_feats_[len(args.train_classes):]
-            self.class_feats_[pred_all] = ((self.count[pred_new] - 1) * self.class_feats_[pred_all] + item) / \
-                                          self.count[pred_new]
             cnt = self.count[pred_new]
-            lw = LedoitWolf().fit(self.new_feats[pred_new])
-            cov = lw.covariance_
-            self.cov_known[pred_all] = cnt / (cnt + self.soft) * cov + self.soft / (
-                        cnt + self.soft) * self.cov_matrix + np.eye(
-                self.val_feats.shape[1]) * self.epsilon
+            old_mu = self.class_feats_[pred_all]
+            new_mu = ((cnt-1)*old_mu + x)/cnt
+            self.class_feats_[pred_all] = new_mu
 
-            # cov_known[pred_all] = cnt / (cnt + soft_) * cov_known[pred_all] + soft_ / (cnt + soft_) * prior
 
-            self.inv_cov_list[pred_all] = np.linalg.inv(self.cov_known[pred_all])
-            return prob.argmax()
+            recent_feats = self.new_recent_feats[pred_new]
+            recent_feats.append(x)
+            if len(recent_feats) > self.lw_window:
+                recent_feats.pop(0)
+            self.new_recent_feats[pred_new] = recent_feats
+
+            if len(recent_feats) > 1:
+                Xi = torch.stack(recent_feats).cpu().numpy()
+                lw = LedoitWolf().fit(Xi)
+                cov_new = torch.tensor(lw.covariance_, device=self.device, dtype=torch.float32)
+            else:
+                delta = x - new_mu
+                cov_new = delta.unsqueeze(1) @ delta.unsqueeze(0)
+
+            cov_final = cnt/(cnt+self.soft)*cov_new + self.soft/(cnt+self.soft)*self.cov_matrix + torch.eye(x.shape[0], device=self.device)*self.epsilon
+            self.est_cov_list[pred_new] = cov_new
+            self.cov_known[pred_all] = cov_final
+            self.L_list[pred_all] = self._cholesky_safe(cov_final)
+            return pred_all
