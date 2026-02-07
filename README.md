@@ -1,7 +1,7 @@
 
 ---
 
-# Adaptive Gaussian Expansion for On-the-Fly Category Discovery
+# Adaptive Gaussian Expansion for On-the-Fly Category Discovery (ICLR-2026)
 
 ![teaser](assets/AGE.jpg)
 
@@ -79,7 +79,7 @@ Below are the t-SNE visualizations of our features:
 </p>
 
 * **Left:** Ground truth labels.  
-* **Right:** Predictions by AGE (Adaptive Gaussian Expansion).  
+* **Right:** Predictions by AGE.  
 
 ## 🙏 Acknowledgements
 
