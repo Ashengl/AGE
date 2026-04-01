@@ -81,6 +81,20 @@ Below are the t-SNE visualizations of our features:
 * **Left:** Ground truth labels.  
 * **Right:** Predictions by AGE.  
 
+## ✏️ Citation
+
+If you find our paper and code useful in your research, please consider giving a star and citation:
+
+```BibTeX
+@inproceedings{
+li2026adaptive,
+title={Adaptive Gaussian Expansion for On-the-fly Category Discovery},
+author={Chunming Li and Shidong Wang and Haofeng Zhang},
+booktitle={ICLR},
+year={2026}
+}
+```
+
 ## 🙏 Acknowledgements
 
 Our implementation builds upon:
